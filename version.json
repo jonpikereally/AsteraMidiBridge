@@ -1,5 +1,5 @@
 {
-  "version": "2.0",
+  "version": "2.1",
   "zip": "https://raw.githubusercontent.com/jonpikereally/AsteraMidiBridge/main/dist/AsteraMidiBridge.zip",
-  "notes": "Astera App Midi Bridge version 2."
+  "notes": "Works with AsteraNext: reads effect crossfades and Now Playing from whichever Astera app (AsteraApp or AsteraNext) is serving the remote API"
 }

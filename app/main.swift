@@ -297,10 +297,12 @@ final class Bridge: ObservableObject {
     }
     @Published var crossfades: [String: Double] = [:]   // seconds per program uuid, read from AsteraApp's database
     @Published var dbConnected = false
+    private var dbReadingFrom: String?   // main thread: the database last reported in the log
     private var dbRunningUUID: String?
     private let dbQueue = DispatchQueue(label: "bridge.db")
     private var dbPath: String?
     private var dbMTime: Date?
+    private var dbServerUUIDs: Set<String> = []   // program uuids the remote API serves (dbQueue only)
     private var dbWarned = false
     private var dbTimer: DispatchSourceTimer?
     private var loadingConfig = false
@@ -1207,6 +1209,12 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
                 guard self.currentAsteraEndpoint() == endpoint else { return }
                 self.programs = ps
                 self.applyRunning(force: false)
+                let ids = Set(ps.map { $0.uuid })
+                self.dbQueue.async {
+                    guard ids != self.dbServerUUIDs else { return }
+                    self.dbServerUUIDs = ids
+                    if self.config.dbPath == nil { self.dbPath = nil; self.dbMTime = nil }   // re-pick the matching app's data
+                }
                 for p in ps where self.tiles[p.uuid] == nil && self.pendingTiles[p.uuid] == nil { self.fetchTile(p.uuid) }
             }
         }
@@ -1526,17 +1534,47 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
 
     // MARK: AsteraApp database (read-only): per-effect crossfade + what is running
 
+    /// AsteraApp (com.asteraled.app) keeps its data in "astera-led"; AsteraNext (com.asteraled.next)
+    /// in "astera-led.db3", with the same tables. Both can be installed, and only one serves the
+    /// remote API at a time, so use the file whose programs match what the API lists.
     private func findDB() -> String? {
         if let p = config.dbPath { return p }
         let fm = FileManager.default
         let base = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Containers")
         guard let dirs = try? fm.contentsOfDirectory(atPath: base.path) else { return nil }
-        for d in dirs {
-            let p = base.appendingPathComponent(d).appendingPathComponent("Data/Library/astera-led").path
-            if fm.fileExists(atPath: p) { return p }
+        var found: [String] = []
+        for name in ["astera-led.db3", "astera-led"] {        // AsteraNext first: it wins ties
+            for d in dirs {
+                let p = base.appendingPathComponent(d).appendingPathComponent("Data/Library/\(name)").path
+                if fm.fileExists(atPath: p) { found.append(p) }
+            }
         }
-        return nil
+        if found.count < 2 { return found.first }
+        if dbServerUUIDs.isEmpty { return nil }                // wait until the remote API has listed its programs
+        var best: String?
+        var bestHits = -1
+        for p in found {
+            let hits = dbProgramUUIDs(p).intersection(dbServerUUIDs).count
+            if hits > bestHits { best = p; bestHits = hits }
+        }
+        return best
     }
+
+    private func dbProgramUUIDs(_ path: String) -> Set<String> {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { sqlite3_close(db); return [] }
+        defer { sqlite3_close(db) }
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "select unique_id from programs", -1, &st, nil) == SQLITE_OK, let stmt = st else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var ids: Set<String> = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 0) { ids.insert(String(cString: c)) }
+        }
+        return ids
+    }
+
+    private static func dbAppName(_ path: String) -> String { path.hasSuffix(".db3") ? "AsteraNext" : "AsteraApp" }
 
     private func startDBTimer() {
         let t = DispatchSource.makeTimerSource(queue: dbQueue)
@@ -1553,7 +1591,10 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
 
     private func pollDB() {
         if dbPath == nil { dbPath = findDB() }
-        guard let path = dbPath else { dbFailed("not found, or access not allowed"); return }
+        guard let path = dbPath else {
+            if config.dbPath == nil && dbServerUUIDs.isEmpty { return }   // still waiting for the program list
+            dbFailed("not found, or access not allowed"); return
+        }
         guard let m = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date else {
             dbFailed("access not allowed"); return
         }
@@ -1585,7 +1626,10 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
         dbMTime = m
         work.async { self.wCrossfade = fades }
         DispatchQueue.main.async {
-            if !self.dbConnected { self.addLog("Reading effect settings from AsteraApp (\(fades.count) effects)") }
+            if self.dbReadingFrom != path {
+                self.dbReadingFrom = path
+                self.addLog("Reading effect settings from \(Bridge.dbAppName(path)) (\(fades.count) effects)")
+            }
             self.dbConnected = true
             if self.crossfades != fades { self.crossfades = fades }
             if running != self.dbRunningUUID {
