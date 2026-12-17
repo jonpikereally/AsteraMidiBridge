@@ -8,7 +8,7 @@ and CCs into lighting changes in AsteraApp.
 Everything a chat needs is in this file, including a script that writes the `.mid` files with no extra
 software. It works whether or not the chat can read Jon's files.
 
-Rig and app state as of 2026-11-17, bridge version 1.7.
+Rig and app state as of 2026-11-17, bridge version 2.2.
 
 ---
 
