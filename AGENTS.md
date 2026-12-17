@@ -25,3 +25,17 @@ the app update themselves from `version.json` and `dist/AsteraMidiBridge.zip`. P
 
 Never send SIGABRT to the app (it pops a crash dialog). Restart it with `pkill -TERM -x AsteraMidiBridge`
 and reopen `build/Astera MIDI Bridge.app`. Use a copy of the settings via `ASTERA_BRIDGE_CONFIG` for tests.
+
+`./tests/run.sh` tests the Xone:K2 logic without a K2, AsteraApp or lights. Run it after any change to `app/k2.swift`.
+
+## Xone:K2 mode
+
+- `app/k2.swift` holds all the logic, with no CoreMIDI or UI, and runs on the bridge's `work` queue.
+  `app/k2_window.swift` is its window. `Bridge` supplies levels, launches and lamp messages.
+- Numbers are for Latching Layers off. Lamps: red is the button's own note, amber +36, green +72. LAYER and
+  the bottom-right button use +4 and +8. Lamps only respond on the K2's own MIDI channel (15 by default).
+- A hold button must never stick. Anything that disconnects or disables the K2 must release the holds.
+- Blackout, mute, full and dim override a level and keep the real one in `held`. A brightness change from
+  anywhere else cancels the override.
+- Launches go out one at a time (`sendLaunch`), so a quick tap on strobe can't arrive after the scene it returns to.
+- Error codes are `AMB-K2-xxx`, listed in `docs/k2-errors.md`. The build fails if one is missing. Never reuse a code.

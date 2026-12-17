@@ -8,8 +8,13 @@ APP="$OUT/Astera App Midi Bridge.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
+# Every error code in the source must be explained in the public list.
+for code in $(grep -hoE 'AMB-K2-[0-9]{3}' k2.swift | sort -u); do
+  grep -q "$code" ../docs/k2-errors.md || { echo "docs/k2-errors.md is missing $code"; exit 1; }
+done
+
 swiftc -parse-as-library -O -swift-version 5 -target arm64-apple-macos13.0 \
-  main.swift setup.swift control_sections.swift midi_assignment.swift -o "$APP/Contents/MacOS/AsteraMidiBridge"
+  main.swift setup.swift control_sections.swift midi_assignment.swift k2.swift k2_window.swift -o "$APP/Contents/MacOS/AsteraMidiBridge"
 
 cp ../config.json "$APP/Contents/Resources/config.json"
 

@@ -261,7 +261,14 @@ final class LevelStore: ObservableObject {
 // MARK: - Bridge
 
 final class Bridge: ObservableObject {
-    @Published var enabled = true { didSet { let v = enabled; work.async { self.wEnabled = v } } }
+    @Published var enabled = true { didSet {
+        let v = enabled
+        work.async {
+            guard self.wEnabled != v else { return }
+            self.wEnabled = v
+            if v { self.k2.resume() } else { self.k2.suspend() }
+        }
+    } }
     @Published var monitor = false { didSet { let v = monitor; work.async { self.wMonitor = v } } }
     @Published var monitorFilter = "MPK" { didSet { let v = monitorFilter.lowercased(); work.async { self.wFilter = v } } }
     @Published var asteraOnline = false
@@ -285,6 +292,31 @@ final class Bridge: ObservableObject {
         }
     }
     @Published var conflict: LearnConflict?
+
+    // Xone:K2 mode (the logic is in k2.swift)
+    @Published var k2Settings = K2Settings() {
+        didSet {
+            guard !loadingConfig, k2Settings != oldValue else { return }
+            config.root["k2"] = k2Settings.json
+            writeConfig()
+            updateK2Layout()
+        }
+    }
+    @Published private(set) var k2Layout = K2Layout()
+    @Published private(set) var k2Connected = false
+    @Published private(set) var k2Error: K2Error?
+    private let k2 = K2Controller()                // work queue only
+    private var k2Watch: AnyCancellable?
+    private var k2SceneWatch: AnyCancellable?
+    private var k2Source = MIDIEndpointRef()       // main thread
+    private var k2Lamps = MIDIEndpointRef()        // main thread
+    private var outPort = MIDIPortRef()
+    private var wK2Lamps = MIDIEndpointRef()
+    private var wK2Channel: UInt8 = 14             // MIDI channel 15, the K2's default; follows the K2
+    private var wK2Sending = false
+    private var levelSetAt: [String: Double] = [:]
+    private var launchInFlight = false
+    private var nextLaunch: [String: String]?
     @Published var selectedMappingID: UUID?
 
     /// Fade scene changes using each effect's own Crossfade setting from AsteraApp.
@@ -376,6 +408,7 @@ final class Bridge: ObservableObject {
                 try? fm.copyItem(at: bundled, to: configURL)
             }
         }
+        setUpK2()
         loadConfig()
         startMIDI()
         startFlushTimer()
@@ -450,6 +483,7 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
             lastSaved = c.mappings
             loadingConfig = true
             fadeFollow = c.fadeFollow
+            k2Settings = K2Settings(json: c.root["k2"] as? [String: Any])
             let changedEndpoint = configureRouting(c)
             loadingConfig = false
             if changedEndpoint {
@@ -459,6 +493,7 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
                 programs = []
                 levelStore.set([:])
             }
+            updateK2Layout()
             addLog("Loaded \(c.mappings.count) mappings")
         } catch {
             addLog("Config error: \(error.localizedDescription)")
@@ -547,7 +582,9 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
     /// Queues a level in AsteraApp's units. A master knob move during a fade changes its final level.
     private func queueBrightness(_ level: Double, for target: String) {
         brightnessLimitChecks[target] = nil
+        if !wK2Sending { k2.levelChangedElsewhere(target) }
         levels[target] = level
+        levelSetAt[target] = ProcessInfo.processInfo.systemUptime
         if fadeTarget != nil && target == wMasterID {
             fadeTarget = level
             pendingBrightness[target] = nil
@@ -1105,6 +1142,9 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
                 asteraEndpoint = AsteraEndpoint(host: config.host, port: config.port)
                 endpointLock.unlock()
                 levels.removeAll()
+                levelSetAt.removeAll()
+                launchInFlight = false
+                nextLaunch = nil
                 wMasterID = nil
             }
             wMappings = config.mappings
@@ -1231,6 +1271,7 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
         MIDIInputPortCreateWithProtocol(client, "in" as CFString, ._1_0, &inPort) { [weak self] list, refCon in
             self?.receive(list, tag: Int(bitPattern: refCon))
         }
+        MIDIOutputPortCreate(client, "out" as CFString, &outPort)
         configureVirtualMIDIPort()
         rescan()
     }
@@ -1309,8 +1350,101 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
             addLog("- disconnected: \(n)")
         }
         if let v = activeVirtualPort { names.append("\(v) (virtual – other apps send here)") }
+        findK2()
         sources = names
         availableMIDISources = available.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    // MARK: Xone:K2
+
+    private static func isK2(_ name: String) -> Bool { name.lowercased().contains("xone:k2") }
+
+    private func setUpK2() {
+        k2.level = { [weak self] target in
+            guard let self, let level = self.levels[target] else { return nil }
+            let maximum = Double(self.wBrightnessLimits[target] ?? 100)
+            return maximum > 0 ? min(100, level / maximum * 100) : 0
+        }
+        k2.setLevel = { [weak self] target, percent in
+            guard let self else { return }
+            self.wK2Sending = true
+            self.queueBrightness(BrightnessLimit.scaled(percent, fullScale: 100, maximum: self.wBrightnessLimits[target] ?? 100),
+                                 for: target)
+            self.wK2Sending = false
+        }
+        k2.launch = { [weak self] uuid, cut in self?.launchWithFade(["uuid": uuid], cut: cut) }
+        k2.light = { [weak self] note, on in self?.lightK2(note, on) }
+        k2.report = { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self, self.k2Error != error else { return }
+                self.k2Error = error
+                if let error { self.addLog("Xone:K2: \(error.message) Error code: \(error.rawValue)") }
+            }
+        }
+        k2Watch = Publishers.MergeMany($programs.map { _ in () }.eraseToAnyPublisher(),
+                                       $targets.map { _ in () }.eraseToAnyPublisher(),
+                                       $mappings.map { _ in () }.eraseToAnyPublisher())
+            .debounce(for: .milliseconds(50), scheduler: DispatchQueue.main)
+            .sink { [weak self] in self?.updateK2Layout() }
+        k2SceneWatch = $nowPlaying.compactMap { $0?.uuid }.removeDuplicates().sink { [weak self] uuid in
+            self?.work.async { self?.k2.sceneStarted(uuid) }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            // Don't quit with the lights blacked out: give the real levels a moment to go out.
+            let sent: Bool = self.work.sync {
+                self.k2.suspend()
+                return self.flushBrightness()
+            }
+            if sent { Thread.sleep(forTimeInterval: 0.3) }
+        }
+    }
+
+    /// Fills in the automatic choices and hands the result to the K2. Main thread.
+    private func updateK2Layout() {
+        let layout = K2Layout(settings: k2Settings,
+                              programs: programs.map { ($0.uuid, $0.name) },
+                              mapped: mappings.compactMap { $0.action == "launch" ? $0.program["uuid"] : nil },
+                              targets: targets.map(\.id),
+                              master: targets.first(where: \.isMaster)?.id,
+                              hasK2Mappings: mappings.contains { $0.source.map(Self.isK2) ?? false })
+        if k2Layout != layout { k2Layout = layout }
+        work.async { self.k2.apply(layout) }
+    }
+
+    /// Called after every MIDI setup change. Main thread.
+    private func findK2() {
+        let source = connected.keys.first { Self.isK2(displayName($0)) } ?? 0
+        var lamps = MIDIEndpointRef()
+        if source != 0 {
+            let outputs = (0..<MIDIGetNumberOfDestinations()).map { MIDIGetDestination($0) }.filter { Self.isK2(displayName($0)) }
+            let name = displayName(source)
+            lamps = outputs.first { displayName($0) == name } ?? outputs.first ?? 0
+        }
+        guard source != k2Source || lamps != k2Lamps else { return }
+        k2Source = source
+        k2Lamps = lamps
+        k2Connected = source != 0
+        work.async {
+            self.wK2Lamps = lamps
+            guard source != 0 else { self.k2.disconnect(); return }
+            self.k2.connect()
+            self.k2.report(lamps == 0 ? .lightsOutput : nil)
+        }
+    }
+
+    private func handleK2(channel: UInt8, isNote: Bool, number: Int, value: Int, noteOn: Bool) {
+        if channel != wK2Channel { wK2Channel = channel; k2.connect() }   // the lamps listen on the K2's own channel
+        if isNote { k2.note(number, pressed: noteOn) } else { k2.cc(number, value: value) }
+    }
+
+    private func lightK2(_ note: Int, _ on: Bool) {
+        guard wK2Lamps != 0 else { return }
+        let bytes: [UInt8] = [(on ? 0x90 : 0x80) | wK2Channel, UInt8(note & 0x7F), on ? 127 : 0]
+        var list = MIDIPacketList()
+        let packet = MIDIPacketListInit(&list)
+        _ = MIDIPacketListAdd(&list, MemoryLayout<MIDIPacketList>.size, packet, 0, bytes.count, bytes)
+        MIDISend(outPort, wK2Lamps, &list)
     }
 
     // MARK: MIDI receive (CoreMIDI thread)
@@ -1350,6 +1484,15 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
             if isNote { addLog("[\(source)] \(status == 0x90 && d2 > 0 ? "note_on " : "note_off") channel=\(ch) note=\(d1) velocity=\(d2)") }
             else if isCC { addLog("[\(source)] cc channel=\(ch) cc=\(d1) value=\(d2)") }
             else { addLog("[\(source)] program_change channel=\(ch) program=\(d1)") }
+        }
+
+        if Self.isK2(source), k2.layout.enabled, isNote ? k2.owns(note: Int(d1)) : (isCC && k2.owns(cc: Int(d1))) {
+            if wLearning != nil {
+                addLog("That control is used by Xone:K2 mode. Pick another, or turn K2 mode off to map it yourself.")
+                return
+            }
+            if wEnabled { handleK2(channel: channel, isNote: isNote, number: Int(d1), value: Int(d2), noteOn: status == 0x90 && d2 > 0) }
+            return
         }
 
         let key = "\(tag)-\(isNote ? 0x90 : status)-\(d1)"
@@ -1409,6 +1552,7 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
         addLog("[\(source)] => \(m.label)")
         switch m.action {
         case "launch":
+            if let uuid = m.program["uuid"] { k2.launchedElsewhere(uuid) }
             launchWithFade(m.program)
         case "select_target":
             if let target = m.target { selectOnly(target) }
@@ -1448,14 +1592,27 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
     }
 
     private func launchNow(_ spec: [String: String]) {
-        get("/api/launch", spec.map { ($0.key, $0.value) })
+        sendLaunch(spec)
         DispatchQueue.main.async { self.noteLaunched(spec) }
+    }
+
+    /// One launch at a time, so two quick ones can't reach AsteraApp in the wrong order and leave
+    /// the first scene running. If several arrive while one is being answered, only the last is sent.
+    private func sendLaunch(_ spec: [String: String]) {
+        if launchInFlight { nextLaunch = spec; return }
+        launchInFlight = true
+        get("/api/launch", spec.map { ($0.key, $0.value) }) { _ in
+            self.work.async {
+                self.launchInFlight = false
+                if let next = self.nextLaunch { self.nextLaunch = nil; self.sendLaunch(next) }
+            }
+        }
     }
 
     /// AsteraApp's remote API can only cut to a scene, so the fade is done here:
     /// dim the master brightness to 0, switch scene, then bring it back up.
-    private func launchWithFade(_ spec: [String: String]) {
-        let dur = wFadeOn ? min(5, spec["uuid"].flatMap { wCrossfade[$0] } ?? 0) : 0
+    private func launchWithFade(_ spec: [String: String], cut: Bool = false) {
+        let dur = wFadeOn && !cut ? min(5, spec["uuid"].flatMap { wCrossfade[$0] } ?? 0) : 0
         guard dur >= 0.1, let master = wMasterID else {
             if fadeTarget == nil { launchNow(spec); return }
             // an instant-cut effect arrived mid-fade: cut now and snap brightness back
@@ -1487,7 +1644,9 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
             }
             self.work.async {
                 guard gen == self.fadeGen else { return }
-                if let level = level {
+                // A level set here moments ago may not have reached AsteraApp yet, so its answer would be old.
+                let justSet = ProcessInfo.processInfo.systemUptime - (self.levelSetAt[master] ?? -10) < 1
+                if let level = level, !justSet {
                     let bounded = self.boundedBrightness(level, for: master)
                     self.fadeTarget = bounded
                     self.fadeCurrent = bounded
@@ -1645,22 +1804,26 @@ if let t = ProcessInfo.processInfo.environment["ASTERA_BRIDGE_TEST_ADD_TARGET"] 
         if nowPlaying?.uuid != p.uuid { nowPlaying = p }
     }
 
+    /// Sends the waiting levels. Returns false if there were none. Work queue only.
+    private func flushBrightness() -> Bool {
+        guard !pendingBrightness.isEmpty else { return false }
+        let pending = pendingBrightness
+        pendingBrightness = [:]
+        var sent: [String: Int] = [:]
+        for (tid, requested) in pending {
+            let level = Int(boundedBrightness(Double(requested), for: tid).rounded())
+            sent[tid] = level
+            get("/api/set_brightness", [("id", tid), ("brightness", "\(level)")])
+        }
+        let levels = sent
+        DispatchQueue.main.async { self.levelStore.set(levels) }
+        return true
+    }
+
     private func startFlushTimer() {
         let t = DispatchSource.makeTimerSource(queue: work)
         t.schedule(deadline: .now(), repeating: .milliseconds(50))
-        t.setEventHandler { [weak self] in
-            guard let self = self, !self.pendingBrightness.isEmpty else { return }
-            let pending = self.pendingBrightness
-            self.pendingBrightness = [:]
-            var sent: [String: Int] = [:]
-            for (tid, requested) in pending {
-                let level = Int(self.boundedBrightness(Double(requested), for: tid).rounded())
-                sent[tid] = level
-                self.get("/api/set_brightness", [("id", tid), ("brightness", "\(level)")])
-            }
-            let levels = sent
-            DispatchQueue.main.async { self.levelStore.set(levels) }
-        }
+        t.setEventHandler { [weak self] in _ = self?.flushBrightness() }
         t.resume()
         flushTimer = t
     }
@@ -1697,6 +1860,7 @@ struct ConfigureView: View {
                 Button("Reload Config") { b.reloadConfig() }
                 Spacer()
                 Text("v\(b.currentVersion)").font(.caption).foregroundColor(.secondary)
+                Button("Xone:K2…") { openWindow(id: "k2") }
                 Button("Open Control") { openWindow(id: "control") }
             }
         }
@@ -2399,6 +2563,10 @@ struct MenuContent: View {
             openWindow(id: "control")
             NSApp.activate(ignoringOtherApps: true)
         }
+        Button("Open Xone:K2") {
+            openWindow(id: "k2")
+            NSApp.activate(ignoringOtherApps: true)
+        }
         VisibilityToggles(showDockIcon: $showDockIcon, showMenuBarIcon: $showMenuBarIcon)
         Button("Check for Updates…") { b.checkForUpdates() }
         Divider()
@@ -2462,6 +2630,9 @@ struct AsteraMidiBridgeApp: App {
         }
         Window("Control", id: "control") {
             ControlView(b: bridge)
+        }
+        Window("Xone:K2", id: "k2") {
+            K2View(b: bridge)
         }
         MenuBarExtra(isInserted: menuBarVisibility) {
             MenuContent(b: bridge, showDockIcon: dockVisibility, showMenuBarIcon: menuBarVisibility)

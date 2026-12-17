@@ -42,6 +42,31 @@ the latest version and restart.
   checkbox under **MIDI Mappings** to turn it off.
 - **Save Settings… / Load Settings…:** keep mappings in a file, or move them to another Mac.
 
+## Xone:K2
+
+Plug in an Allen & Heath Xone:K2 and it becomes a lighting desk, with no mapping to do.
+Choose **Open Xone:K2** from the menu bar icon menu, or **Xone:K2…** in Configure, to change what it controls.
+
+| Control | What it does |
+|---|---|
+| **A–P** | Launch a scene. Green is running, amber is ready. |
+| **LAYER** | Next page of 16 scenes. There are three: red, amber, green. |
+| **Button 1 under the first row of knobs** | Strobe scene while held, then back to the scene before |
+| **Button 2** | White scene while held, then back to the scene before |
+| **Button 3 / 4** | Full brightness / dim to 20% while held |
+| **Bottom-right button** | Tap for blackout, tap again to bring the lights back. Hold for a momentary blackout. |
+| **Faders 1–4** | Brightness: the master, then your other targets. A fader does nothing until it reaches the current level, so the lights never jump. |
+| **Top encoders** | Fine-tune the same four targets, 2% a click. Press to mute or unmute. |
+
+- It starts with your mapped scenes, then the rest of AsteraApp's list, and picks the strobe and white
+  scenes by name. Faders and encoders follow each target's **Maximum Brightness**.
+- The twelve knobs, the other eight buttons under them and the two bottom encoders stay free to map in Configure.
+- Scenes launched from other controllers, Ableton or AsteraApp light up on the K2 too.
+- Unplugging the K2, or turning off K2 mode or the bridge, lets go of any held effect.
+- If you already mapped a K2 by hand, K2 mode stays off until you turn it on.
+- The K2's **Latching Layers** must be off. On an M-series Mac it needs K2 firmware 2.5.0 or later.
+- Errors are explained in [docs/k2-errors.md](docs/k2-errors.md).
+
 ## Control
 
 - **Now Playing** shows the current effect with its Astera tile and color.
